@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define HR_NATIVE_ABI_VERSION 1u
+#define HR_NATIVE_ABI_VERSION 2u
 
 typedef enum HrScalerKind {
     HR_SCALER_OFF = 0,
@@ -177,7 +177,12 @@ typedef struct HrFrameGenPrepareInfo {
     float frameTimeMs;
     float cameraNear;
     float cameraFar;
+    float viewSpaceToMeters;
     float cameraFovVerticalRadians;
+    float cameraPosition[3];
+    float cameraUp[3];
+    float cameraRight[3];
+    float cameraForward[3];
     int32_t transferFunction; /* 0=sRGB, 1=Gamma2.2, 2=PQ, 3=scRGB */
     float minLuminance;
     float maxLuminance;
@@ -195,6 +200,7 @@ typedef struct HrFrameGenDispatchInfo {
     float frameTimeMs;
     float cameraNear;
     float cameraFar;
+    float viewSpaceToMeters;
     float cameraFovVerticalRadians;
     int32_t transferFunction;
     float minLuminance;

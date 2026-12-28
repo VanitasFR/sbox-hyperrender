@@ -5,8 +5,24 @@
 #include "hyperrender_native.h"
 #include "usvk.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static void copy_or_default_unit_vec3(const float in[3], float out[3], float dx, float dy, float dz) {
+    float x = in[0], y = in[1], z = in[2];
+    float len2 = x * x + y * y + z * z;
+    if (isfinite(len2) && len2 > 1e-8f) {
+        float inv = 1.0f / sqrtf(len2);
+        out[0] = x * inv;
+        out[1] = y * inv;
+        out[2] = z * inv;
+    } else {
+        out[0] = dx;
+        out[1] = dy;
+        out[2] = dz;
+    }
+}
 
 static HrDeviceInfo g_device;
 static int32_t g_device_loaded = 0;
@@ -331,11 +347,14 @@ HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc)
     pd.frameTimeMilliseconds = desc->frameTimeMs;
     pd.cameraNear = desc->cameraNear;
     pd.cameraFar = desc->cameraFar;
-    pd.viewSpaceToMeters = 1.0f;
+    pd.viewSpaceToMeters = (isfinite(desc->viewSpaceToMeters) && desc->viewSpaceToMeters > 0.0f) ? desc->viewSpaceToMeters : 1.0f;
     pd.cameraVerticalFovRadians = desc->cameraFovVerticalRadians;
-    pd.cameraUp[2] = 1.0f;
-    pd.cameraRight[0] = 1.0f;
-    pd.cameraForward[1] = 1.0f;
+    pd.cameraPosition[0] = isfinite(desc->cameraPosition[0]) ? desc->cameraPosition[0] : 0.0f;
+    pd.cameraPosition[1] = isfinite(desc->cameraPosition[1]) ? desc->cameraPosition[1] : 0.0f;
+    pd.cameraPosition[2] = isfinite(desc->cameraPosition[2]) ? desc->cameraPosition[2] : 0.0f;
+    copy_or_default_unit_vec3(desc->cameraUp, pd.cameraUp, 0.0f, 0.0f, 1.0f);
+    copy_or_default_unit_vec3(desc->cameraRight, pd.cameraRight, 1.0f, 0.0f, 0.0f);
+    copy_or_default_unit_vec3(desc->cameraForward, pd.cameraForward, 0.0f, 1.0f, 0.0f);
     pd.transferFunction = (UsVkFrameGenTransferFunction)desc->transferFunction;
     pd.minLuminance = desc->minLuminance;
     pd.maxLuminance = desc->maxLuminance;
@@ -360,7 +379,7 @@ HR_API int32_t hr_framegen_dispatch(void *ctx, const HrFrameGenDispatchInfo *des
     dd.frameTimeMilliseconds = desc->frameTimeMs;
     dd.cameraNear = desc->cameraNear;
     dd.cameraFar = desc->cameraFar;
-    dd.viewSpaceToMeters = 1.0f;
+    dd.viewSpaceToMeters = (isfinite(desc->viewSpaceToMeters) && desc->viewSpaceToMeters > 0.0f) ? desc->viewSpaceToMeters : 1.0f;
     dd.cameraVerticalFovRadians = desc->cameraFovVerticalRadians;
     dd.transferFunction = (UsVkFrameGenTransferFunction)desc->transferFunction;
     dd.minLuminance = desc->minLuminance;
