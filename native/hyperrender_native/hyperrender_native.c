@@ -3,10 +3,12 @@
  */
 
 #include "hyperrender_native.h"
+#include "reactive_mask_spv.h"
 #include "usvk.h"
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void copy_or_default_unit_vec3(const float in[3], float out[3], float dx, float dy, float dz) {
@@ -47,6 +49,24 @@ static UsVkScalerId map_scaler(int32_t scaler) {
         case HR_SCALER_ASR:   return USVK_SCALER_ASR;
         case HR_SCALER_DLSS5: return USVK_SCALER_DLSS5;
         default:              return USVK_SCALER_OFF;
+    }
+}
+
+static int32_t unmap_scaler(UsVkScalerId scaler) {
+    switch (scaler) {
+        case USVK_SCALER_OFF:   return HR_SCALER_OFF;
+        case USVK_SCALER_AUTO:  return HR_SCALER_AUTO;
+        case USVK_SCALER_FSR1:  return HR_SCALER_FSR1;
+        case USVK_SCALER_FSR3:  return HR_SCALER_FSR3;
+        case USVK_SCALER_FSR4:  return HR_SCALER_FSR4;
+        case USVK_SCALER_XESS:  return HR_SCALER_XESS;
+        case USVK_SCALER_DLSS:  return HR_SCALER_DLSS;
+        case USVK_SCALER_SGSR1: return HR_SCALER_SGSR1;
+        case USVK_SCALER_SGSR2: return HR_SCALER_SGSR2;
+        case USVK_SCALER_NIS:   return HR_SCALER_NIS;
+        case USVK_SCALER_ASR:   return HR_SCALER_ASR;
+        case USVK_SCALER_DLSS5: return HR_SCALER_DLSS5;
+        default:                return HR_SCALER_OFF;
     }
 }
 
@@ -272,6 +292,7 @@ HR_API int32_t hr_upscaler_dispatch(void *ctx, const HrUpscalerDispatchInfo *des
     dd.depth = to_usvk_image(&desc->depth);
     dd.motionVectors = to_usvk_image(&desc->motionVectors);
     dd.reactiveMask = to_usvk_image(&desc->reactiveMask);
+    dd.transparencyAndComposition = to_usvk_image(&desc->transparencyAndComposition);
     dd.output = to_usvk_image(&desc->output);
     dd.renderSize.width = desc->renderWidth;
     dd.renderSize.height = desc->renderHeight;
@@ -306,6 +327,22 @@ HR_API int32_t hr_upscaler_dispatch(void *ctx, const HrUpscalerDispatchInfo *des
     return (int32_t)res;
 }
 
+HR_API int32_t hr_upscaler_get_status(void *ctx, HrUpscalerStatus *outStatus) {
+    if (!ctx || !outStatus) return -1;
+    memset(outStatus, 0, sizeof(*outStatus));
+    UsVkUpscalerStatus st;
+    memset(&st, 0, sizeof(st));
+    UsVkResult res = usvkUpscalerGetStatus((const UsVkUpscalerContext *)ctx, &st);
+    if (res != USVK_OK) return (int32_t)res;
+    outStatus->requestedScaler = unmap_scaler(st.requestedScaler);
+    outStatus->activeScaler = unmap_scaler(st.activeScaler);
+    outStatus->ready = st.ready ? 1u : 0u;
+    outStatus->usedFallback = st.usedFallback ? 1u : 0u;
+    outStatus->traits = st.traits;
+    snprintf(outStatus->reason, sizeof(outStatus->reason), "%s", st.reason);
+    return 0;
+}
+
 HR_API int32_t hr_upscaler_retire_frame(void *ctx, uint64_t completedFrameIndex) {
     if (!ctx) return -1;
     return (int32_t)usvkUpscalerRetireFrame((UsVkUpscalerContext *)ctx, completedFrameIndex);
@@ -313,6 +350,278 @@ HR_API int32_t hr_upscaler_retire_frame(void *ctx, uint64_t completedFrameIndex)
 
 HR_API void hr_upscaler_destroy(void *ctx) {
     if (ctx) usvkUpscalerDestroy((UsVkUpscalerContext *)ctx);
+}
+
+/* ---- Lightweight auto-reactive / T&C mask compute pipeline (embedded SPIR-V) ---- */
+#define HR_RM_SETS 8u
+
+typedef struct HrReactiveMaskCtx {
+    VkDevice device;
+    VkSampler sampler;
+    VkDescriptorSetLayout setLayout;
+    VkPipelineLayout pipelineLayout;
+    VkPipeline pipeline;
+    VkDescriptorPool pool;
+    VkDescriptorSet sets[HR_RM_SETS];
+    PFN_vkCreateSampler createSampler;
+    PFN_vkDestroySampler destroySampler;
+    PFN_vkCreateShaderModule createShaderModule;
+    PFN_vkDestroyShaderModule destroyShaderModule;
+    PFN_vkCreateDescriptorSetLayout createSetLayout;
+    PFN_vkDestroyDescriptorSetLayout destroySetLayout;
+    PFN_vkCreatePipelineLayout createPipelineLayout;
+    PFN_vkDestroyPipelineLayout destroyPipelineLayout;
+    PFN_vkCreateComputePipelines createComputePipelines;
+    PFN_vkDestroyPipeline destroyPipeline;
+    PFN_vkCreateDescriptorPool createPool;
+    PFN_vkDestroyDescriptorPool destroyPool;
+    PFN_vkAllocateDescriptorSets allocSets;
+    PFN_vkUpdateDescriptorSets updateSets;
+    PFN_vkCmdBindPipeline cmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets cmdBindSets;
+    PFN_vkCmdPushConstants cmdPushConstants;
+    PFN_vkCmdDispatch cmdDispatch;
+    PFN_vkCmdPipelineBarrier cmdBarrier;
+} HrReactiveMaskCtx;
+
+typedef struct HrReactiveMaskPush {
+    uint32_t width;
+    uint32_t height;
+    float threshold;
+    float maxReactive;
+} HrReactiveMaskPush;
+
+HR_API void *hr_reactive_mask_create(void) {
+    if (!g_device_loaded) return NULL;
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)(uintptr_t)g_device.getDeviceProcAddr;
+    VkDevice dev = (VkDevice)(uintptr_t)g_device.device;
+    HrReactiveMaskCtx *c = (HrReactiveMaskCtx *)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->device = dev;
+
+    c->createSampler = (PFN_vkCreateSampler)gdpa(dev, "vkCreateSampler");
+    c->destroySampler = (PFN_vkDestroySampler)gdpa(dev, "vkDestroySampler");
+    c->createShaderModule = (PFN_vkCreateShaderModule)gdpa(dev, "vkCreateShaderModule");
+    c->destroyShaderModule = (PFN_vkDestroyShaderModule)gdpa(dev, "vkDestroyShaderModule");
+    c->createSetLayout = (PFN_vkCreateDescriptorSetLayout)gdpa(dev, "vkCreateDescriptorSetLayout");
+    c->destroySetLayout = (PFN_vkDestroyDescriptorSetLayout)gdpa(dev, "vkDestroyDescriptorSetLayout");
+    c->createPipelineLayout = (PFN_vkCreatePipelineLayout)gdpa(dev, "vkCreatePipelineLayout");
+    c->destroyPipelineLayout = (PFN_vkDestroyPipelineLayout)gdpa(dev, "vkDestroyPipelineLayout");
+    c->createComputePipelines = (PFN_vkCreateComputePipelines)gdpa(dev, "vkCreateComputePipelines");
+    c->destroyPipeline = (PFN_vkDestroyPipeline)gdpa(dev, "vkDestroyPipeline");
+    c->createPool = (PFN_vkCreateDescriptorPool)gdpa(dev, "vkCreateDescriptorPool");
+    c->destroyPool = (PFN_vkDestroyDescriptorPool)gdpa(dev, "vkDestroyDescriptorPool");
+    c->allocSets = (PFN_vkAllocateDescriptorSets)gdpa(dev, "vkAllocateDescriptorSets");
+    c->updateSets = (PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
+    c->cmdBindPipeline = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
+    c->cmdBindSets = (PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
+    c->cmdPushConstants = (PFN_vkCmdPushConstants)gdpa(dev, "vkCmdPushConstants");
+    c->cmdDispatch = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
+    c->cmdBarrier = (PFN_vkCmdPipelineBarrier)gdpa(dev, "vkCmdPipelineBarrier");
+
+    if (!c->createSampler || !c->createShaderModule || !c->createSetLayout || !c->createPipelineLayout ||
+        !c->createComputePipelines || !c->createPool || !c->allocSets || !c->updateSets ||
+        !c->cmdBindPipeline || !c->cmdBindSets || !c->cmdPushConstants || !c->cmdDispatch || !c->cmdBarrier) {
+        hr_log(2, "hr_reactive_mask_create failed: missing core Vulkan entry points");
+        free(c);
+        return NULL;
+    }
+
+    VkSamplerCreateInfo sampInfo;
+    memset(&sampInfo, 0, sizeof(sampInfo));
+    sampInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampInfo.magFilter = VK_FILTER_LINEAR;
+    sampInfo.minFilter = VK_FILTER_LINEAR;
+    sampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (c->createSampler(dev, &sampInfo, NULL, &c->sampler) != VK_SUCCESS) {
+        hr_reactive_mask_destroy(c);
+        return NULL;
+    }
+
+    VkDescriptorSetLayoutBinding bindings[4];
+    memset(bindings, 0, sizeof(bindings));
+    for (uint32_t i = 0; i < 2; i++) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[i].descriptorCount = 1u;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    for (uint32_t i = 2; i < 4; i++) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        bindings[i].descriptorCount = 1u;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+
+    VkDescriptorSetLayoutCreateInfo dslInfo;
+    memset(&dslInfo, 0, sizeof(dslInfo));
+    dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslInfo.bindingCount = 4u;
+    dslInfo.pBindings = bindings;
+    if (c->createSetLayout(dev, &dslInfo, NULL, &c->setLayout) != VK_SUCCESS) {
+        hr_reactive_mask_destroy(c);
+        return NULL;
+    }
+
+    VkPushConstantRange pcRange;
+    pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcRange.offset = 0u;
+    pcRange.size = sizeof(HrReactiveMaskPush);
+
+    VkPipelineLayoutCreateInfo plInfo;
+    memset(&plInfo, 0, sizeof(plInfo));
+    plInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plInfo.setLayoutCount = 1u;
+    plInfo.pSetLayouts = &c->setLayout;
+    plInfo.pushConstantRangeCount = 1u;
+    plInfo.pPushConstantRanges = &pcRange;
+    if (c->createPipelineLayout(dev, &plInfo, NULL, &c->pipelineLayout) != VK_SUCCESS) {
+        hr_reactive_mask_destroy(c);
+        return NULL;
+    }
+
+    VkShaderModuleCreateInfo smInfo;
+    memset(&smInfo, 0, sizeof(smInfo));
+    smInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smInfo.codeSize = sizeof(kReactiveMaskSpv);
+    smInfo.pCode = kReactiveMaskSpv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (c->createShaderModule(dev, &smInfo, NULL, &module) != VK_SUCCESS) {
+        hr_reactive_mask_destroy(c);
+        return NULL;
+    }
+
+    VkComputePipelineCreateInfo cpInfo;
+    memset(&cpInfo, 0, sizeof(cpInfo));
+    cpInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpInfo.stage.module = module;
+    cpInfo.stage.pName = "main";
+    cpInfo.layout = c->pipelineLayout;
+    VkResult pr = c->createComputePipelines(dev, VK_NULL_HANDLE, 1u, &cpInfo, NULL, &c->pipeline);
+    c->destroyShaderModule(dev, module, NULL);
+    if (pr != VK_SUCCESS) {
+        hr_reactive_mask_destroy(c);
+        return NULL;
+    }
+
+    VkDescriptorPoolSize poolSizes[2];
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    poolSizes[0].descriptorCount = 2u * HR_RM_SETS;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    poolSizes[1].descriptorCount = 2u * HR_RM_SETS;
+    VkDescriptorPoolCreateInfo poolInfo;
+    memset(&poolInfo, 0, sizeof(poolInfo));
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = HR_RM_SETS;
+    poolInfo.poolSizeCount = 2u;
+    poolInfo.pPoolSizes = poolSizes;
+    if (c->createPool(dev, &poolInfo, NULL, &c->pool) != VK_SUCCESS) {
+        hr_reactive_mask_destroy(c);
+        return NULL;
+    }
+
+    VkDescriptorSetLayout layouts[HR_RM_SETS];
+    for (uint32_t i = 0; i < HR_RM_SETS; i++) layouts[i] = c->setLayout;
+    VkDescriptorSetAllocateInfo allocInfo;
+    memset(&allocInfo, 0, sizeof(allocInfo));
+    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocInfo.descriptorPool = c->pool;
+    allocInfo.descriptorSetCount = HR_RM_SETS;
+    allocInfo.pSetLayouts = layouts;
+    if (c->allocSets(dev, &allocInfo, c->sets) != VK_SUCCESS) {
+        hr_reactive_mask_destroy(c);
+        return NULL;
+    }
+
+    return c;
+}
+
+HR_API int32_t hr_reactive_mask_dispatch(void *ctx, const HrReactiveMaskDispatchInfo *desc) {
+    if (!ctx || !desc || !desc->commandBuffer || desc->width == 0 || desc->height == 0 ||
+        !desc->preTransparent.view || !desc->postTransparent.view ||
+        !desc->reactiveMask.view || !desc->transparencyMask.view) {
+        hr_log(2, "hr_reactive_mask_dispatch failed: invalid arguments or null image view");
+        return -1;
+    }
+
+    HrReactiveMaskCtx *c = (HrReactiveMaskCtx *)ctx;
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)desc->commandBuffer;
+    VkDescriptorSet set = c->sets[desc->frameSlot % HR_RM_SETS];
+
+    VkDescriptorImageInfo imgs[4];
+    memset(imgs, 0, sizeof(imgs));
+    imgs[0].sampler = c->sampler;
+    imgs[0].imageView = (VkImageView)(uintptr_t)desc->preTransparent.view;
+    imgs[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    imgs[1].sampler = c->sampler;
+    imgs[1].imageView = (VkImageView)(uintptr_t)desc->postTransparent.view;
+    imgs[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    imgs[2].imageView = (VkImageView)(uintptr_t)desc->reactiveMask.view;
+    imgs[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    imgs[3].imageView = (VkImageView)(uintptr_t)desc->transparencyMask.view;
+    imgs[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+    VkWriteDescriptorSet writes[4];
+    memset(writes, 0, sizeof(writes));
+    for (uint32_t i = 0; i < 4; i++) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1u;
+        writes[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &imgs[i];
+    }
+    c->updateSets(c->device, 4u, writes, 0u, NULL);
+
+    HrReactiveMaskPush push;
+    push.width = desc->width;
+    push.height = desc->height;
+    push.threshold = (isfinite(desc->threshold) && desc->threshold >= 0.0f) ? desc->threshold : 0.04f;
+    push.maxReactive = (isfinite(desc->maxReactive) && desc->maxReactive > 0.0f) ? fminf(desc->maxReactive, 0.9f) : 0.9f;
+
+    c->cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
+    c->cmdBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelineLayout, 0u, 1u, &set, 0u, NULL);
+    c->cmdPushConstants(cmd, c->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+    c->cmdDispatch(cmd, (desc->width + 7u) / 8u, (desc->height + 7u) / 8u, 1u);
+
+    /* Ensure mask writes are visible to subsequent upscaler compute reads. */
+    VkImageMemoryBarrier barriers[2];
+    memset(barriers, 0, sizeof(barriers));
+    VkImage targets[2] = {
+        (VkImage)(uintptr_t)desc->reactiveMask.handle,
+        (VkImage)(uintptr_t)desc->transparencyMask.handle
+    };
+    for (int i = 0; i < 2; i++) {
+        barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[i].image = targets[i];
+        barriers[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        barriers[i].subresourceRange.levelCount = 1u;
+        barriers[i].subresourceRange.layerCount = 1u;
+    }
+    c->cmdBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  0u, 0u, NULL, 0u, NULL, 2u, barriers);
+    return 0;
+}
+
+HR_API void hr_reactive_mask_destroy(void *ctx) {
+    if (!ctx) return;
+    HrReactiveMaskCtx *c = (HrReactiveMaskCtx *)ctx;
+    if (c->pool && c->destroyPool) c->destroyPool(c->device, c->pool, NULL);
+    if (c->pipeline && c->destroyPipeline) c->destroyPipeline(c->device, c->pipeline, NULL);
+    if (c->pipelineLayout && c->destroyPipelineLayout) c->destroyPipelineLayout(c->device, c->pipelineLayout, NULL);
+    if (c->setLayout && c->destroySetLayout) c->destroySetLayout(c->device, c->setLayout, NULL);
+    if (c->sampler && c->destroySampler) c->destroySampler(c->device, c->sampler, NULL);
+    free(c);
 }
 
 HR_API void *hr_framegen_create(const HrFrameGenCreateInfo *info) {

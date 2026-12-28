@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define HR_NATIVE_ABI_VERSION 2u
+#define HR_NATIVE_ABI_VERSION 3u
 
 typedef enum HrScalerKind {
     HR_SCALER_OFF = 0,
@@ -135,6 +135,7 @@ typedef struct HrUpscalerDispatchInfo {
     HrImage depth;
     HrImage motionVectors;
     HrImage reactiveMask;
+    HrImage transparencyAndComposition;
     HrImage output;
     uint32_t renderWidth;
     uint32_t renderHeight;
@@ -213,6 +214,28 @@ typedef struct HrFrameGenDispatchInfo {
 
 typedef void (*HrLogCallback)(int32_t severity, const char *message);
 
+typedef struct HrUpscalerStatus {
+    int32_t requestedScaler;
+    int32_t activeScaler;
+    uint32_t ready;
+    uint32_t usedFallback;
+    uint32_t traits;
+    char reason[160];
+} HrUpscalerStatus;
+
+typedef struct HrReactiveMaskDispatchInfo {
+    uint64_t commandBuffer;
+    HrImage preTransparent;
+    HrImage postTransparent;
+    HrImage reactiveMask;
+    HrImage transparencyMask;
+    uint32_t width;
+    uint32_t height;
+    float threshold;
+    float maxReactive;
+    uint32_t frameSlot;
+} HrReactiveMaskDispatchInfo;
+
 HR_API uint32_t hr_get_abi_version(void);
 HR_API const char *hr_get_version(void);
 HR_API void hr_set_log_callback(HrLogCallback callback);
@@ -223,8 +246,13 @@ HR_API int32_t hr_upscaler_get_jitter_phase_count(int32_t scaler, uint32_t rende
 HR_API int32_t hr_upscaler_get_jitter_offset(int32_t index, int32_t phaseCount, float *outX, float *outY);
 HR_API void *hr_upscaler_create(const HrUpscalerCreateInfo *info);
 HR_API int32_t hr_upscaler_dispatch(void *ctx, const HrUpscalerDispatchInfo *desc);
+HR_API int32_t hr_upscaler_get_status(void *ctx, HrUpscalerStatus *outStatus);
 HR_API int32_t hr_upscaler_retire_frame(void *ctx, uint64_t completedFrameIndex);
 HR_API void hr_upscaler_destroy(void *ctx);
+
+HR_API void *hr_reactive_mask_create(void);
+HR_API int32_t hr_reactive_mask_dispatch(void *ctx, const HrReactiveMaskDispatchInfo *desc);
+HR_API void hr_reactive_mask_destroy(void *ctx);
 
 HR_API void *hr_framegen_create(const HrFrameGenCreateInfo *info);
 HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc);
