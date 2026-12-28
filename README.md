@@ -37,6 +37,27 @@ Work/
 
 > **Disclaimer:** Modifying local Steam binaries with the native patch is at the user's own risk in case Facepunch introduces client binary integrity checks in the future.
 
+## Runtime Model Assets (`UniversalScalers-Vulkan`)
+
+`libhyperrender_native.so` / `hyperrender_native.dll` ships with built-in open shaders (`FSR 3.1.6`, `FSR 3.1.6 FG`, `SGSR 2`, `NIS`, `FSR 1`, `SGSR 1`, `ASR`). External ML models (`FSR 4.1.2`, `FSR 4.0.2 ML FG`, `XeSS 2`, `DLSS`) are **never bundled** in the compiled bridge.
+
+- **Linux asset search path** (`src/usvk_store.cpp`):
+  1. `$USVK_DATA_DIR` (if set)
+  2. `$XDG_DATA_HOME/universal-scalers` (if set)
+  3. `$HOME/.local/share/universal-scalers`
+- **Asset fetcher (`include/usvk_setup.h` / `CMakeLists.txt`):**
+  - Standalone CLI executable target: **`usvk-setup`** (enabled by `-DUSVK_BUILD_SETUP=ON`), downloading & converting up to ~410 MB of vendor models locally.
+  - Non-blocking C API: `usvkAssetsOpen` / `usvkAssetsNeedFetch` / `usvkAssetsFetch` / `usvkAssetsPoll` / `usvkAssetsClose`.
+  - **DLSS 5 Neural Rendering** remains strictly opt-in (`-DHYPERRENDER_ENABLE_DLSS5=ON` + `r_dlss5_opt_in 1`) and excluded from default fetches.
+
+## Verification Matrix
+
+```bash
+./scripts/run_hyperrender_matrix.sh                        # Layer 1: headless live GPU + VVL
+./scripts/run_hyperrender_matrix.sh --engine --timeout=180 # Layer 1 + Layer 2 opt-in sweep
+./scripts/run_hyperrender_matrix.sh --engine --validation  # + live VK_LAYER_KHRONOS_validation
+```
+
 ## Quick Start
 
 ### Linux

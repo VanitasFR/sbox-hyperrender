@@ -238,17 +238,30 @@ HR_API void *hr_upscaler_create(const HrUpscalerCreateInfo *info) {
     UsVkUpscalerContext *ctx = NULL;
     UsVkResult res = usvkUpscalerCreate(&ci, &ctx);
     if (res != USVK_OK || !ctx) {
-        if (err[0] != '\0') hr_log(2, err);
-        else hr_log(2, usvkResultToString(res));
+        char diag[512];
+        snprintf(diag, sizeof(diag),
+                 "hr_upscaler_create failed: code=%d (%s) scaler=%d quality=%d render=%ux%u out=%ux%u fmt=%d detail=%s",
+                 (int)res, usvkResultToString(res), info->scaler, info->quality,
+                 info->maxRenderWidth, info->maxRenderHeight, info->outputWidth, info->outputHeight,
+                 info->colorVkFormat, err[0] ? err : "(none)");
+        hr_log(2, diag);
         return NULL;
     }
     return ctx;
 }
 
 HR_API int32_t hr_upscaler_dispatch(void *ctx, const HrUpscalerDispatchInfo *desc) {
-    if (!ctx || !desc || !desc->commandBuffer) return -1;
-    if (desc->motionVectorScaleX == 0.0f || desc->motionVectorScaleY == 0.0f) {
-        hr_log(1, "Ignoring upscaler dispatch with zero motionVectorScale.");
+    if (!ctx || !desc || !desc->commandBuffer) {
+        hr_log(2, "hr_upscaler_dispatch failed: code=-1 (null ctx, desc, or commandBuffer)");
+        return -1;
+    }
+    if (desc->motionVectorScaleX == 0.0f || desc->motionVectorScaleY == 0.0f ||
+        !isfinite(desc->motionVectorScaleX) || !isfinite(desc->motionVectorScaleY)) {
+        char diag[256];
+        snprintf(diag, sizeof(diag),
+                 "hr_upscaler_dispatch failed: code=-2 (invalid motionVectorScale=%g,%g) frame=%llu",
+                 desc->motionVectorScaleX, desc->motionVectorScaleY, (unsigned long long)desc->frameIndex);
+        hr_log(2, diag);
         return -2;
     }
 
@@ -276,7 +289,21 @@ HR_API int32_t hr_upscaler_dispatch(void *ctx, const HrUpscalerDispatchInfo *des
     dd.reset = desc->reset != 0;
     dd.frameIndex = desc->frameIndex;
     dd.frameSlot = desc->frameSlot;
-    return (int32_t)usvkUpscalerDispatch((UsVkUpscalerContext *)ctx, &dd);
+    UsVkResult res = usvkUpscalerDispatch((UsVkUpscalerContext *)ctx, &dd);
+    if (res != USVK_OK) {
+        char diag[512];
+        snprintf(diag, sizeof(diag),
+                 "hr_upscaler_dispatch failed: code=%d (%s) frame=%llu render=%ux%u out=%ux%u colorFmt=%d(%ux%u) depthFmt=%d mvFmt=%d outFmt=%d(%ux%u) near=%g far=%g fov=%g dt=%g jitter=%g,%g",
+                 (int)res, usvkResultToString(res), (unsigned long long)desc->frameIndex,
+                 desc->renderWidth, desc->renderHeight, desc->outputWidth, desc->outputHeight,
+                 desc->color.vkFormat, desc->color.width, desc->color.height,
+                 desc->depth.vkFormat, desc->motionVectors.vkFormat,
+                 desc->output.vkFormat, desc->output.width, desc->output.height,
+                 desc->cameraNear, desc->cameraFar, desc->cameraFovVerticalRadians,
+                 desc->frameTimeMs, desc->jitterX, desc->jitterY);
+        hr_log(2, diag);
+    }
+    return (int32_t)res;
 }
 
 HR_API int32_t hr_upscaler_retire_frame(void *ctx, uint64_t completedFrameIndex) {
@@ -324,15 +351,32 @@ HR_API void *hr_framegen_create(const HrFrameGenCreateInfo *info) {
     UsVkFrameGenContext *ctx = NULL;
     UsVkResult res = usvkFrameGenCreate(&ci, &ctx);
     if (res != USVK_OK || !ctx) {
-        hr_log(2, usvkResultToString(res));
+        char diag[384];
+        snprintf(diag, sizeof(diag),
+                 "hr_framegen_create failed: code=%d (%s) backend=%d render=%ux%u display=%ux%u fmt=%d",
+                 (int)res, usvkResultToString(res), info->backend,
+                 info->maxRenderWidth, info->maxRenderHeight, info->displayWidth, info->displayHeight,
+                 info->colorVkFormat);
+        hr_log(2, diag);
         return NULL;
     }
     return ctx;
 }
 
 HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc) {
-    if (!ctx || !desc || !desc->commandBuffer || desc->frameIndex == 0) return -1;
-    if (desc->motionVectorScaleX == 0.0f || desc->motionVectorScaleY == 0.0f) return -2;
+    if (!ctx || !desc || !desc->commandBuffer || desc->frameIndex == 0) {
+        hr_log(2, "hr_framegen_prepare failed: code=-1 (null ctx/desc/commandBuffer or frameIndex==0)");
+        return -1;
+    }
+    if (desc->motionVectorScaleX == 0.0f || desc->motionVectorScaleY == 0.0f ||
+        !isfinite(desc->motionVectorScaleX) || !isfinite(desc->motionVectorScaleY)) {
+        char diag[256];
+        snprintf(diag, sizeof(diag),
+                 "hr_framegen_prepare failed: code=-2 (invalid motionVectorScale=%g,%g) frame=%llu",
+                 desc->motionVectorScaleX, desc->motionVectorScaleY, (unsigned long long)desc->frameIndex);
+        hr_log(2, diag);
+        return -2;
+    }
 
     UsVkFrameGenPrepareDesc pd;
     memset(&pd, 0, sizeof(pd));
@@ -362,11 +406,28 @@ HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc)
     pd.color = to_usvk_fg_image(&desc->color);
     pd.depth = to_usvk_fg_image(&desc->depth);
     pd.motionVectors = to_usvk_fg_image(&desc->motionVectors);
-    return (int32_t)usvkFrameGenPrepare((UsVkFrameGenContext *)ctx, &pd);
+    UsVkResult res = usvkFrameGenPrepare((UsVkFrameGenContext *)ctx, &pd);
+    if (res != USVK_OK) {
+        char diag[512];
+        snprintf(diag, sizeof(diag),
+                 "hr_framegen_prepare failed: code=%d (%s) frame=%llu reset=%u render=%ux%u colorFmt=%d(%ux%u) depthFmt=%d(%ux%u) mvFmt=%d(%ux%u) near=%g far=%g fov=%g dt=%g xfer=%d lum=%g..%g (hint: prior un-dispatched frame must be retired first)",
+                 (int)res, usvkResultToString(res), (unsigned long long)desc->frameIndex, desc->reset,
+                 desc->renderWidth, desc->renderHeight,
+                 desc->color.vkFormat, desc->color.width, desc->color.height,
+                 desc->depth.vkFormat, desc->depth.width, desc->depth.height,
+                 desc->motionVectors.vkFormat, desc->motionVectors.width, desc->motionVectors.height,
+                 desc->cameraNear, desc->cameraFar, desc->cameraFovVerticalRadians,
+                 desc->frameTimeMs, desc->transferFunction, desc->minLuminance, desc->maxLuminance);
+        hr_log(2, diag);
+    }
+    return (int32_t)res;
 }
 
 HR_API int32_t hr_framegen_dispatch(void *ctx, const HrFrameGenDispatchInfo *desc) {
-    if (!ctx || !desc || !desc->commandBuffer || desc->frameIndex == 0) return -1;
+    if (!ctx || !desc || !desc->commandBuffer || desc->frameIndex == 0) {
+        hr_log(2, "hr_framegen_dispatch failed: code=-1 (null ctx/desc/commandBuffer or frameIndex==0)");
+        return -1;
+    }
 
     UsVkFrameGenDispatchDesc dd;
     memset(&dd, 0, sizeof(dd));
@@ -388,7 +449,20 @@ HR_API int32_t hr_framegen_dispatch(void *ctx, const HrFrameGenDispatchInfo *des
     dd.interpolationPhase = desc->interpolationPhase;
     dd.color = to_usvk_fg_image(&desc->color);
     dd.output = to_usvk_fg_image(&desc->output);
-    return (int32_t)usvkFrameGenDispatch((UsVkFrameGenContext *)ctx, &dd);
+    UsVkResult res = usvkFrameGenDispatch((UsVkFrameGenContext *)ctx, &dd);
+    if (res != USVK_OK) {
+        char diag[512];
+        snprintf(diag, sizeof(diag),
+                 "hr_framegen_dispatch failed: code=%d (%s) frame=%llu phase=%g display=%ux%u colorFmt=%d(%ux%u) outFmt=%d(%ux%u) near=%g far=%g fov=%g dt=%g xfer=%d lum=%g..%g",
+                 (int)res, usvkResultToString(res), (unsigned long long)desc->frameIndex,
+                 desc->interpolationPhase, desc->displayWidth, desc->displayHeight,
+                 desc->color.vkFormat, desc->color.width, desc->color.height,
+                 desc->output.vkFormat, desc->output.width, desc->output.height,
+                 desc->cameraNear, desc->cameraFar, desc->cameraFovVerticalRadians,
+                 desc->frameTimeMs, desc->transferFunction, desc->minLuminance, desc->maxLuminance);
+        hr_log(2, diag);
+    }
+    return (int32_t)res;
 }
 
 HR_API int32_t hr_framegen_retire_frame(void *ctx, uint64_t completedFrameIndex) {
