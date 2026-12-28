@@ -8,6 +8,7 @@ bin/
 obj/
 build/
 out/
+native/usvk_setup_build/
 *.so
 *.dll
 *.dylib
