@@ -1,0 +1,25 @@
+# Cloned engine and third-party SDK repositories
+/sbox-public/
+/deps/*
+!/deps/README.md
+
+# Build outputs and temporary files
+bin/
+obj/
+build/
+out/
+*.so
+*.dll
+*.dylib
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.log
+*.tmp
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+.directory
