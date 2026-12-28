@@ -29,6 +29,31 @@ static void copy_or_default_unit_vec3(const float in[3], float out[3], float dx,
 static HrDeviceInfo g_device;
 static int32_t g_device_loaded = 0;
 static HrLogCallback g_log_cb = NULL;
+static UsVkAssets *g_assets = NULL;
+static int32_t g_assets_tried = 0;
+
+static void hr_close_assets(void) {
+    if (g_assets) {
+        usvkAssetsClose(g_assets);
+        g_assets = NULL;
+    }
+    g_assets_tried = 0;
+}
+
+static const UsVkAssetLoader *hr_asset_loader(void) {
+    if (!g_assets && !g_assets_tried) {
+        g_assets_tried = 1;
+        UsVkAssetsInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        ai.application = "sbox-hyperrender";
+        if (usvkAssetsOpen(&ai, &g_assets) == USVK_OK && g_assets) {
+            atexit(hr_close_assets);
+        } else {
+            g_assets = NULL;
+        }
+    }
+    return g_assets ? usvkAssetsGetLoader(g_assets) : NULL;
+}
 
 static void hr_log(int32_t severity, const char *msg) {
     if (g_log_cb && msg) g_log_cb(severity, msg);
@@ -144,7 +169,7 @@ HR_API int32_t hr_probe_capabilities(uint64_t physicalDevice, HrCapabilities *ou
 
     UsVkInstalledAssets assets;
     memset(&assets, 0, sizeof(assets));
-    usvkProbeInstalledAssets(NULL, &assets);
+    usvkProbeInstalledAssets(hr_asset_loader(), &assets);
 
     outCaps->vendorId = caps.vendorId;
     outCaps->deviceId = caps.deviceId;
@@ -186,11 +211,12 @@ HR_API int32_t hr_probe_capabilities(uint64_t physicalDevice, HrCapabilities *ou
 
     /* Smart "Auto" policy:
      * - FSR 4 FP8 on FP8-capable GPUs with assets.
+     * - DLSS on NVIDIA GPUs with assets (never auto-select DLSS on AMD/Intel).
      * - Never auto-select FSR 4 INT8 on RDNA 2 or older (keep opt-in).
      * - Default to FSR 3.1.6 on non-FP8 / non-RTX GPUs. */
     if (caps.supportsFsr4Fp8 && assets.hasFsr4Fp8) {
         snprintf(outCaps->recommendedAutoScaler, sizeof(outCaps->recommendedAutoScaler), "%s", "fsr4_fp8");
-    } else if (caps.supportsDlss4 && assets.hasDlssWeightsM) {
+    } else if (caps.vendorId == 0x10DE && caps.supportsDlss4 && assets.hasDlssWeightsM) {
         snprintf(outCaps->recommendedAutoScaler, sizeof(outCaps->recommendedAutoScaler), "%s", "dlss");
     } else {
         snprintf(outCaps->recommendedAutoScaler, sizeof(outCaps->recommendedAutoScaler), "%s", "fsr3");
@@ -232,7 +258,7 @@ HR_API void *hr_upscaler_create(const HrUpscalerCreateInfo *info) {
         memset(&caps, 0, sizeof(caps));
         memset(&assets, 0, sizeof(assets));
         usvkQueryDeviceCapabilities(ci.physicalDevice, &caps);
-        usvkProbeInstalledAssets(NULL, &assets);
+        usvkProbeInstalledAssets(hr_asset_loader(), &assets);
         if (caps.supportsFsr4Fp8 && assets.hasFsr4Fp8) scaler = USVK_SCALER_FSR4;
         else scaler = USVK_SCALER_FSR3;
     }
@@ -250,6 +276,7 @@ HR_API void *hr_upscaler_create(const HrUpscalerCreateInfo *info) {
     if (info->autoExposure) ci.flags |= USVK_UPSCALER_FLAG_AUTO_EXPOSURE;
     if (info->enableSharpening) ci.flags |= USVK_UPSCALER_FLAG_ENABLE_SHARPENING;
     ci.frameSlots = info->frameSlots > 0 ? info->frameSlots : 3u;
+    ci.assetLoader = hr_asset_loader();
 
     char err[256] = {0};
     ci.errorText = err;
@@ -654,6 +681,7 @@ HR_API void *hr_framegen_create(const HrFrameGenCreateInfo *info) {
     ci.displayHeight = info->displayHeight;
     ci.colorFormat = (VkFormat)info->colorVkFormat;
     ci.backend = backend;
+    ci.assetLoader = hr_asset_loader();
     if (info->invertedDepth) ci.flags |= USVK_FRAMEGEN_FLAG_DEPTH_INVERTED;
     if (info->linearColor) ci.flags |= USVK_FRAMEGEN_FLAG_LINEAR_COLOR;
 

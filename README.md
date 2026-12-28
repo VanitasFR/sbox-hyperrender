@@ -46,9 +46,24 @@ Work/
   2. `$XDG_DATA_HOME/universal-scalers` (if set)
   3. `$HOME/.local/share/universal-scalers`
 - **Asset fetcher (`include/usvk_setup.h` / `CMakeLists.txt`):**
-  - Standalone CLI executable target: **`usvk-setup`** (enabled by `-DUSVK_BUILD_SETUP=ON`), downloading & converting up to ~410 MB of vendor models locally.
-  - Non-blocking C API: `usvkAssetsOpen` / `usvkAssetsNeedFetch` / `usvkAssetsFetch` / `usvkAssetsPoll` / `usvkAssetsClose`.
+  - Build out-of-tree with `clang`/`clang++` (keeps `deps/UniversalScalers-Vulkan` clean and avoids a GCC 16.2.1 FP rounding mismatch on `xess`/`xefg`):
+    ```bash
+    cmake -S deps/UniversalScalers-Vulkan -B native/usvk_setup_build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+      -DUSVK_BUILD_SETUP=ON -DUSVK_BUILD_TESTS=OFF -DUSVK_BUILD_PROBE=OFF -DUSVK_BUILD_EXAMPLES=OFF \
+      -DUSVK_BUILD_SHARED=OFF -DUSVK_BUILD_DLSS_NR=OFF
+    cmake --build native/usvk_setup_build --target usvk_setup
+    ```
+  - Fetch verified vendor models locally (**never redistribute** converted files, as they hold vendor code/data under vendor licences):
+    ```bash
+    ./native/usvk_setup_build/usvk-setup fetch fsr4 fsr4_mlfg xess xefg dlss dlssg
+    ./native/usvk_setup_build/usvk-setup status
+    ```
+  - `dlss` and `dlssg` require `glslang` / `glslangValidator` on `PATH` (or `USVK_GLSLANG`).
   - **DLSS 5 Neural Rendering** remains strictly opt-in (`-DHYPERRENDER_ENABLE_DLSS5=ON` + `r_dlss5_opt_in 1`) and excluded from default fetches.
+  - **All 6 official vendor sets** (`fsr4`, `fsr4_mlfg`, `xess`, `xefg`, `dlss`, `dlssg`) verify SHA-256 cleanly when `usvk-setup` is compiled with `clang`/`clang++`.
+  - **Linux RADV GFX1201 (RX 9070 XT) note:** `Device.cs` automatically sets `radv_cooperative_matrix2_nv=true` (when unset, preserving explicit user overrides such as `radv_cooperative_matrix2_nv=false`) before `vkCreateInstance`, unlocking Mesa 26.3.3's native RDNA 4 FP8 `VK_NV_cooperative_matrix2` path: `auto=fsr4_fp8`, **`FSR 4.1.2 RDNA4 FP8 WMMA active`** (`fallback=0`), and **`FSR 4.0.2 ML FG`** (`created=True`). Explicit `DLSS` only auto-selects on NVIDIA (`0x10DE`).
+  - Non-blocking C API: `usvkAssetsOpen` / `usvkAssetsNeedFetch` / `usvkAssetsFetch` / `usvkAssetsPoll` / `usvkAssetsClose` (wired inside `hyperrender_native.c`).
 
 ## Verification Matrix
 
