@@ -11,6 +11,7 @@ build-win64/
 build-msvc/
 out/
 native/usvk_setup_build/
+native/usvk_setup_build_win64/
 *.so
 *.dll
 *.dylib

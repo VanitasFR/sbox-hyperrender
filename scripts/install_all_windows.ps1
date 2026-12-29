@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: MIT
+# Standalone all-in-one installer for sbox-hyperrender + ALL vendor upscaler/FG assets (Windows x64).
+# Fetches vendor DLLs directly from AMD/Intel/NVIDIA official URLs via MIT usvk-setup.exe
+# and converts them locally into %LOCALAPPDATA%\UniversalScalers (nothing proprietary is bundled).
+# Keeps DLSS 5 strictly excluded unless -IncludeDlss5 is explicitly passed.
+
+[CmdletBinding()]
+param(
+    [string]$GameDir = "",
+    [switch]$IncludeDlss5,
+    [switch]$AssetsOnly,
+    [switch]$Yes
+)
+
+$ErrorActionPreference = "Stop"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ReleaseRepo = "VanitasFR/sbox-hyperrender"
+$ReleaseTag = "v1.0.0-pre.2"
+$SetupExeName = "usvk-setup.exe"
+$ZipName = "sbox-hyperrender-$ReleaseTag-win64.zip"
+
+$TempDir = ""
+function Ensure-TempDir {
+    if (-not $script:TempDir) {
+        $script:TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sbox-hr-all-" + [Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $script:TempDir | Out-Null
+    }
+    return $script:TempDir
+}
+
+function Download-ReleaseAsset([string]$Name, [string]$DestDir) {
+    $out = Join-Path $DestDir $Name
+    if (Get-Command gh -ErrorAction SilentlyContinue) {
+        gh release download $ReleaseTag -R $ReleaseRepo -p $Name -D $DestDir --clobber
+    } else {
+        $url = "https://github.com/$ReleaseRepo/releases/download/$ReleaseTag/$Name"
+        Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+    }
+    return $out
+}
+
+try {
+    # Step 1: Locate or download MIT usvk-setup.exe
+    $SetupExe = Join-Path $ScriptDir $SetupExeName
+    if (-not (Test-Path $SetupExe)) {
+        Write-Host "[1/3] Downloading $SetupExeName from $ReleaseRepo ($ReleaseTag)..." -ForegroundColor Cyan
+        $SetupExe = Download-ReleaseAsset $SetupExeName (Ensure-TempDir)
+    } else {
+        Write-Host "[1/3] Using local $SetupExe" -ForegroundColor Green
+    }
+
+    # Step 2: Fetch & convert ALL vendor upscaler/FG assets directly from official vendor sources
+    $Sets = @("fsr4", "fsr4_mlfg", "xess", "xefg", "dlss", "dlssg")
+    if ($IncludeDlss5) { $Sets += "dlss5" }
+
+    Write-Host ""
+    Write-Host "[2/3] Fetching & converting vendor assets via usvk-setup: $($Sets -join ' ')" -ForegroundColor Cyan
+    Write-Host "      NOTE: Converted files contain vendor code/data under vendor licenses; do NOT redistribute them." -ForegroundColor DarkYellow
+    if (-not $Yes) {
+        $confirm = Read-Host "Proceed with downloading ~230 MiB of official vendor assets? [y/N]"
+        if ($confirm -notin @("y", "Y", "yes", "YES")) {
+            Write-Host "Cancelled." -ForegroundColor Yellow
+            exit 0
+        }
+    }
+
+    & $SetupExe fetch @Sets
+    if ($LASTEXITCODE -ne 0) {
+        throw "usvk-setup fetch exited with code $LASTEXITCODE"
+    }
+    Write-Host ""
+    Write-Host "=== USVK Asset Status ===" -ForegroundColor Cyan
+    & $SetupExe
+
+    if ($AssetsOnly) {
+        Write-Host "Done (-AssetsOnly)." -ForegroundColor Green
+        exit 0
+    }
+
+    # Step 3: Install sbox-hyperrender (reuses local install_windows.ps1 or downloads release zip)
+    Write-Host ""
+    Write-Host "[3/3] Installing sbox-hyperrender..." -ForegroundColor Cyan
+    $InstallerPs1 = Join-Path $ScriptDir "install_windows.ps1"
+    if (-not (Test-Path $InstallerPs1)) {
+        $InstallerPs1 = Download-ReleaseAsset "install_windows.ps1" (Ensure-TempDir)
+    }
+    $argsList = @()
+    if ($GameDir) { $argsList += "-GameDir"; $argsList += $GameDir }
+    if ($Yes) { $argsList += "-Yes" }
+    & $InstallerPs1 @argsList
+}
+finally {
+    if ($TempDir -and (Test-Path $TempDir)) {
+        Remove-Item -Recurse -Force $TempDir
+    }
+}

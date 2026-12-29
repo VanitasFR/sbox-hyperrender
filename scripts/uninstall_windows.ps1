@@ -113,6 +113,10 @@ if ($BackupDir -and (Test-Path $BackupDir)) {
     if (Test-Path (Join-Path $BackupDir $HudRel)) {
         Copy-Item -Force (Join-Path $BackupDir $HudRel) (Join-Path $GameDir $HudRel)
     }
+    if (Test-Path (Join-Path $BackupDir "win64-stock")) {
+        Write-Host "Restoring original stock bin\win64\ native DLLs & sbox-launcher.exe..." -ForegroundColor Cyan
+        Copy-Item -Recurse -Force (Join-Path $BackupDir "win64-stock\*") $GameDir
+    }
     if ($BackupDir -eq $AutoBackup) {
         Remove-Item -Recurse -Force $AutoBackup
     }

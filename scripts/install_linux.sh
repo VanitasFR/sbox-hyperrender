@@ -8,7 +8,7 @@
 set -euo pipefail
 
 RELEASE_REPO="VanitasFR/sbox-hyperrender"
-RELEASE_TAG="v1.0.0-pre.1"
+RELEASE_TAG="v1.0.0-pre.2"
 ZIP_NAME="sbox-hyperrender-${RELEASE_TAG}-linux-x64.zip"
 
 GAME_DIR=""
