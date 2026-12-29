@@ -4,6 +4,7 @@
 
 #include "hyperrender_native.h"
 #include "reactive_mask_spv.h"
+#include "hdr_encode_spv.h"
 #include "usvk.h"
 
 #include <math.h>
@@ -651,6 +652,294 @@ HR_API void hr_reactive_mask_destroy(void *ctx) {
     free(c);
 }
 
+/* ---- Linearized HDR10 PQ / scRGB overlay composite & display encoder (embedded SPIR-V) ---- */
+#define HR_HDR_SETS 32u
+
+typedef struct HrHdrEncodePush {
+    uint32_t width;
+    uint32_t height;
+    uint32_t encodeMode;
+    uint32_t overlayMode;
+    float paperWhiteNits;
+    float peakNits;
+    uint32_t tonemapMode;
+    uint32_t debugMode;
+} HrHdrEncodePush;
+
+typedef struct HrHdrEncodeCtx {
+    VkDevice device;
+    VkSampler sampler;
+    VkDescriptorSetLayout setLayout;
+    VkPipelineLayout pipelineLayout;
+    VkPipeline pipeline;
+    VkDescriptorPool pool;
+    VkDescriptorSet sets[HR_HDR_SETS];
+    PFN_vkCreateSampler createSampler;
+    PFN_vkDestroySampler destroySampler;
+    PFN_vkCreateShaderModule createShaderModule;
+    PFN_vkDestroyShaderModule destroyShaderModule;
+    PFN_vkCreateDescriptorSetLayout createSetLayout;
+    PFN_vkDestroyDescriptorSetLayout destroySetLayout;
+    PFN_vkCreatePipelineLayout createPipelineLayout;
+    PFN_vkDestroyPipelineLayout destroyPipelineLayout;
+    PFN_vkCreateComputePipelines createComputePipelines;
+    PFN_vkDestroyPipeline destroyPipeline;
+    PFN_vkCreateDescriptorPool createPool;
+    PFN_vkDestroyDescriptorPool destroyPool;
+    PFN_vkAllocateDescriptorSets allocSets;
+    PFN_vkUpdateDescriptorSets updateSets;
+    PFN_vkCmdBindPipeline cmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets cmdBindSets;
+    PFN_vkCmdPushConstants cmdPushConstants;
+    PFN_vkCmdDispatch cmdDispatch;
+    PFN_vkCmdPipelineBarrier cmdBarrier;
+} HrHdrEncodeCtx;
+
+HR_API void *hr_hdr_encode_create(void) {
+    if (!g_device_loaded) return NULL;
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)(uintptr_t)g_device.getDeviceProcAddr;
+    VkDevice dev = (VkDevice)(uintptr_t)g_device.device;
+    HrHdrEncodeCtx *c = (HrHdrEncodeCtx *)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->device = dev;
+
+    c->createSampler = (PFN_vkCreateSampler)gdpa(dev, "vkCreateSampler");
+    c->destroySampler = (PFN_vkDestroySampler)gdpa(dev, "vkDestroySampler");
+    c->createShaderModule = (PFN_vkCreateShaderModule)gdpa(dev, "vkCreateShaderModule");
+    c->destroyShaderModule = (PFN_vkDestroyShaderModule)gdpa(dev, "vkDestroyShaderModule");
+    c->createSetLayout = (PFN_vkCreateDescriptorSetLayout)gdpa(dev, "vkCreateDescriptorSetLayout");
+    c->destroySetLayout = (PFN_vkDestroyDescriptorSetLayout)gdpa(dev, "vkDestroyDescriptorSetLayout");
+    c->createPipelineLayout = (PFN_vkCreatePipelineLayout)gdpa(dev, "vkCreatePipelineLayout");
+    c->destroyPipelineLayout = (PFN_vkDestroyPipelineLayout)gdpa(dev, "vkDestroyPipelineLayout");
+    c->createComputePipelines = (PFN_vkCreateComputePipelines)gdpa(dev, "vkCreateComputePipelines");
+    c->destroyPipeline = (PFN_vkDestroyPipeline)gdpa(dev, "vkDestroyPipeline");
+    c->createPool = (PFN_vkCreateDescriptorPool)gdpa(dev, "vkCreateDescriptorPool");
+    c->destroyPool = (PFN_vkDestroyDescriptorPool)gdpa(dev, "vkDestroyDescriptorPool");
+    c->allocSets = (PFN_vkAllocateDescriptorSets)gdpa(dev, "vkAllocateDescriptorSets");
+    c->updateSets = (PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
+    c->cmdBindPipeline = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
+    c->cmdBindSets = (PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
+    c->cmdPushConstants = (PFN_vkCmdPushConstants)gdpa(dev, "vkCmdPushConstants");
+    c->cmdDispatch = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
+    c->cmdBarrier = (PFN_vkCmdPipelineBarrier)gdpa(dev, "vkCmdPipelineBarrier");
+
+    if (!c->createSampler || !c->createShaderModule || !c->createSetLayout || !c->createPipelineLayout ||
+        !c->createComputePipelines || !c->createPool || !c->allocSets || !c->updateSets ||
+        !c->cmdBindPipeline || !c->cmdBindSets || !c->cmdPushConstants || !c->cmdDispatch || !c->cmdBarrier) {
+        hr_log(2, "hr_hdr_encode_create failed: missing core Vulkan entry points");
+        free(c);
+        return NULL;
+    }
+
+    VkSamplerCreateInfo sampInfo;
+    memset(&sampInfo, 0, sizeof(sampInfo));
+    sampInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampInfo.magFilter = VK_FILTER_LINEAR;
+    sampInfo.minFilter = VK_FILTER_LINEAR;
+    sampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (c->createSampler(dev, &sampInfo, NULL, &c->sampler) != VK_SUCCESS) {
+        hr_hdr_encode_destroy(c);
+        return NULL;
+    }
+
+    VkDescriptorSetLayoutBinding bindings[3];
+    memset(bindings, 0, sizeof(bindings));
+    for (uint32_t i = 0; i < 2; i++) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[i].descriptorCount = 1u;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[2].descriptorCount = 1u;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dslInfo;
+    memset(&dslInfo, 0, sizeof(dslInfo));
+    dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslInfo.bindingCount = 3u;
+    dslInfo.pBindings = bindings;
+    if (c->createSetLayout(dev, &dslInfo, NULL, &c->setLayout) != VK_SUCCESS) {
+        hr_hdr_encode_destroy(c);
+        return NULL;
+    }
+
+    VkPushConstantRange pcRange;
+    pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcRange.offset = 0u;
+    pcRange.size = sizeof(HrHdrEncodePush);
+
+    VkPipelineLayoutCreateInfo plInfo;
+    memset(&plInfo, 0, sizeof(plInfo));
+    plInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plInfo.setLayoutCount = 1u;
+    plInfo.pSetLayouts = &c->setLayout;
+    plInfo.pushConstantRangeCount = 1u;
+    plInfo.pPushConstantRanges = &pcRange;
+    if (c->createPipelineLayout(dev, &plInfo, NULL, &c->pipelineLayout) != VK_SUCCESS) {
+        hr_hdr_encode_destroy(c);
+        return NULL;
+    }
+
+    VkShaderModuleCreateInfo smInfo;
+    memset(&smInfo, 0, sizeof(smInfo));
+    smInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smInfo.codeSize = sizeof(kHdrEncodeSpv);
+    smInfo.pCode = kHdrEncodeSpv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (c->createShaderModule(dev, &smInfo, NULL, &module) != VK_SUCCESS) {
+        hr_hdr_encode_destroy(c);
+        return NULL;
+    }
+
+    VkComputePipelineCreateInfo cpInfo;
+    memset(&cpInfo, 0, sizeof(cpInfo));
+    cpInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpInfo.stage.module = module;
+    cpInfo.stage.pName = "main";
+    cpInfo.layout = c->pipelineLayout;
+    VkResult pr = c->createComputePipelines(dev, VK_NULL_HANDLE, 1u, &cpInfo, NULL, &c->pipeline);
+    c->destroyShaderModule(dev, module, NULL);
+    if (pr != VK_SUCCESS) {
+        hr_hdr_encode_destroy(c);
+        return NULL;
+    }
+
+    VkDescriptorPoolSize poolSizes[2];
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    poolSizes[0].descriptorCount = 2u * HR_HDR_SETS;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    poolSizes[1].descriptorCount = 1u * HR_HDR_SETS;
+    VkDescriptorPoolCreateInfo poolInfo;
+    memset(&poolInfo, 0, sizeof(poolInfo));
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = HR_HDR_SETS;
+    poolInfo.poolSizeCount = 2u;
+    poolInfo.pPoolSizes = poolSizes;
+    if (c->createPool(dev, &poolInfo, NULL, &c->pool) != VK_SUCCESS) {
+        hr_hdr_encode_destroy(c);
+        return NULL;
+    }
+
+    VkDescriptorSetLayout layouts[HR_HDR_SETS];
+    for (uint32_t i = 0; i < HR_HDR_SETS; i++) layouts[i] = c->setLayout;
+    VkDescriptorSetAllocateInfo allocInfo;
+    memset(&allocInfo, 0, sizeof(allocInfo));
+    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocInfo.descriptorPool = c->pool;
+    allocInfo.descriptorSetCount = HR_HDR_SETS;
+    allocInfo.pSetLayouts = layouts;
+    if (c->allocSets(dev, &allocInfo, c->sets) != VK_SUCCESS) {
+        hr_hdr_encode_destroy(c);
+        return NULL;
+    }
+
+    return c;
+}
+
+HR_API int32_t hr_hdr_encode_dispatch(void *ctx, const HrHdrEncodeDispatchInfo *desc) {
+    if (!ctx || !desc || !desc->commandBuffer || desc->width == 0 || desc->height == 0 ||
+        !desc->scene.view || !desc->output.view) {
+        hr_log(2, "hr_hdr_encode_dispatch failed: invalid arguments or null image view");
+        return -1;
+    }
+
+    HrHdrEncodeCtx *c = (HrHdrEncodeCtx *)ctx;
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)desc->commandBuffer;
+    VkDescriptorSet set = c->sets[desc->frameSlot % HR_HDR_SETS];
+
+    uint64_t overlayView = desc->overlay.view ? desc->overlay.view : desc->scene.view;
+    uint32_t overlayMode = desc->overlay.view ? desc->overlayMode : 0u;
+
+    VkDescriptorImageInfo imgs[3];
+    memset(imgs, 0, sizeof(imgs));
+    imgs[0].sampler = c->sampler;
+    imgs[0].imageView = (VkImageView)(uintptr_t)desc->scene.view;
+    imgs[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    imgs[1].sampler = c->sampler;
+    imgs[1].imageView = (VkImageView)(uintptr_t)overlayView;
+    imgs[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    imgs[2].imageView = (VkImageView)(uintptr_t)desc->output.view;
+    imgs[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+    VkWriteDescriptorSet writes[3];
+    memset(writes, 0, sizeof(writes));
+    for (uint32_t i = 0; i < 3; i++) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1u;
+        writes[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &imgs[i];
+    }
+    c->updateSets(c->device, 3u, writes, 0u, NULL);
+
+    HrHdrEncodePush push;
+    push.width = desc->width;
+    push.height = desc->height;
+    push.encodeMode = desc->encodeMode;
+    push.overlayMode = overlayMode;
+    push.paperWhiteNits = (isfinite(desc->paperWhiteNits) && desc->paperWhiteNits >= 80.0f) ? fminf(desc->paperWhiteNits, 400.0f) : 203.0f;
+    push.peakNits = (isfinite(desc->peakNits) && desc->peakNits >= 400.0f) ? fminf(desc->peakNits, 4000.0f) : 1000.0f;
+    push.tonemapMode = desc->tonemapMode;
+    push.debugMode = desc->debugMode;
+
+    c->cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
+    c->cmdBindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelineLayout, 0u, 1u, &set, 0u, NULL);
+    c->cmdPushConstants(cmd, c->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+    c->cmdDispatch(cmd, (desc->width + 7u) / 8u, (desc->height + 7u) / 8u, 1u);
+
+    VkImageMemoryBarrier barrier;
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = (VkImage)(uintptr_t)desc->output.handle;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = 1u;
+    barrier.subresourceRange.layerCount = 1u;
+    c->cmdBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  0u, 0u, NULL, 0u, NULL, 1u, &barrier);
+    return 0;
+}
+
+HR_API void hr_hdr_encode_destroy(void *ctx) {
+    if (!ctx) return;
+    HrHdrEncodeCtx *c = (HrHdrEncodeCtx *)ctx;
+    if (c->pool && c->destroyPool) c->destroyPool(c->device, c->pool, NULL);
+    if (c->pipeline && c->destroyPipeline) c->destroyPipeline(c->device, c->pipeline, NULL);
+    if (c->pipelineLayout && c->destroyPipelineLayout) c->destroyPipelineLayout(c->device, c->pipelineLayout, NULL);
+    if (c->setLayout && c->destroySetLayout) c->destroySetLayout(c->device, c->setLayout, NULL);
+    if (c->sampler && c->destroySampler) c->destroySampler(c->device, c->sampler, NULL);
+    free(c);
+}
+
+/* Thin wrapper to retain UsVkFrameGenBackend so we can remap transferFunction for FSR3
+ * (upstream usvk_framegen.cpp casts UsVkFrameGenTransferFunction directly to
+ * FfxApiBackbufferTransferFunction: SRGB=0, PQ=1, SCRGB=2 instead of SRGB=0, GAMMA22=1, PQ=2, SCRGB=3). */
+typedef struct HrFrameGenCtx {
+    UsVkFrameGenContext *ctx;
+    UsVkFrameGenBackend backend;
+} HrFrameGenCtx;
+
+static UsVkFrameGenTransferFunction map_fg_transfer_for_backend(UsVkFrameGenBackend backend, int32_t tf) {
+    if (backend == USVK_FRAMEGEN_BACKEND_FSR3) {
+        if (tf == USVK_FRAMEGEN_TRANSFER_PQ) return (UsVkFrameGenTransferFunction)1;    /* FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ */
+        if (tf == USVK_FRAMEGEN_TRANSFER_SCRGB) return (UsVkFrameGenTransferFunction)2; /* FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB */
+    }
+    return (UsVkFrameGenTransferFunction)tf;
+}
+
 HR_API void *hr_framegen_create(const HrFrameGenCreateInfo *info) {
     if (!g_device_loaded || !info) return NULL;
     if (info->backend == HR_FG_ANR_STUB || info->backend == HR_FG_XEFG_DX12_STUB || info->backend == HR_FG_OFF) {
@@ -697,7 +986,14 @@ HR_API void *hr_framegen_create(const HrFrameGenCreateInfo *info) {
         hr_log(2, diag);
         return NULL;
     }
-    return ctx;
+    HrFrameGenCtx *wrap = (HrFrameGenCtx *)calloc(1, sizeof(*wrap));
+    if (!wrap) {
+        usvkFrameGenDestroy(ctx);
+        return NULL;
+    }
+    wrap->ctx = ctx;
+    wrap->backend = backend;
+    return wrap;
 }
 
 HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc) {
@@ -705,6 +1001,7 @@ HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc)
         hr_log(2, "hr_framegen_prepare failed: code=-1 (null ctx/desc/commandBuffer or frameIndex==0)");
         return -1;
     }
+    HrFrameGenCtx *wrap = (HrFrameGenCtx *)ctx;
     if (desc->motionVectorScaleX == 0.0f || desc->motionVectorScaleY == 0.0f ||
         !isfinite(desc->motionVectorScaleX) || !isfinite(desc->motionVectorScaleY)) {
         char diag[256];
@@ -736,14 +1033,14 @@ HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc)
     copy_or_default_unit_vec3(desc->cameraUp, pd.cameraUp, 0.0f, 0.0f, 1.0f);
     copy_or_default_unit_vec3(desc->cameraRight, pd.cameraRight, 1.0f, 0.0f, 0.0f);
     copy_or_default_unit_vec3(desc->cameraForward, pd.cameraForward, 0.0f, 1.0f, 0.0f);
-    pd.transferFunction = (UsVkFrameGenTransferFunction)desc->transferFunction;
+    pd.transferFunction = map_fg_transfer_for_backend(wrap->backend, desc->transferFunction);
     pd.minLuminance = desc->minLuminance;
     pd.maxLuminance = desc->maxLuminance;
     pd.reset = desc->reset != 0;
     pd.color = to_usvk_fg_image(&desc->color);
     pd.depth = to_usvk_fg_image(&desc->depth);
     pd.motionVectors = to_usvk_fg_image(&desc->motionVectors);
-    UsVkResult res = usvkFrameGenPrepare((UsVkFrameGenContext *)ctx, &pd);
+    UsVkResult res = usvkFrameGenPrepare(wrap->ctx, &pd);
     if (res != USVK_OK) {
         char diag[512];
         snprintf(diag, sizeof(diag),
@@ -765,6 +1062,7 @@ HR_API int32_t hr_framegen_dispatch(void *ctx, const HrFrameGenDispatchInfo *des
         hr_log(2, "hr_framegen_dispatch failed: code=-1 (null ctx/desc/commandBuffer or frameIndex==0)");
         return -1;
     }
+    HrFrameGenCtx *wrap = (HrFrameGenCtx *)ctx;
 
     UsVkFrameGenDispatchDesc dd;
     memset(&dd, 0, sizeof(dd));
@@ -779,14 +1077,14 @@ HR_API int32_t hr_framegen_dispatch(void *ctx, const HrFrameGenDispatchInfo *des
     dd.cameraFar = desc->cameraFar;
     dd.viewSpaceToMeters = (isfinite(desc->viewSpaceToMeters) && desc->viewSpaceToMeters > 0.0f) ? desc->viewSpaceToMeters : 1.0f;
     dd.cameraVerticalFovRadians = desc->cameraFovVerticalRadians;
-    dd.transferFunction = (UsVkFrameGenTransferFunction)desc->transferFunction;
+    dd.transferFunction = map_fg_transfer_for_backend(wrap->backend, desc->transferFunction);
     dd.minLuminance = desc->minLuminance;
     dd.maxLuminance = desc->maxLuminance;
     dd.reset = desc->reset != 0;
     dd.interpolationPhase = desc->interpolationPhase;
     dd.color = to_usvk_fg_image(&desc->color);
     dd.output = to_usvk_fg_image(&desc->output);
-    UsVkResult res = usvkFrameGenDispatch((UsVkFrameGenContext *)ctx, &dd);
+    UsVkResult res = usvkFrameGenDispatch(wrap->ctx, &dd);
     if (res != USVK_OK) {
         char diag[512];
         snprintf(diag, sizeof(diag),
@@ -804,9 +1102,13 @@ HR_API int32_t hr_framegen_dispatch(void *ctx, const HrFrameGenDispatchInfo *des
 
 HR_API int32_t hr_framegen_retire_frame(void *ctx, uint64_t completedFrameIndex) {
     if (!ctx) return -1;
-    return (int32_t)usvkFrameGenRetireFrame((UsVkFrameGenContext *)ctx, completedFrameIndex);
+    HrFrameGenCtx *wrap = (HrFrameGenCtx *)ctx;
+    return (int32_t)usvkFrameGenRetireFrame(wrap->ctx, completedFrameIndex);
 }
 
 HR_API void hr_framegen_destroy(void *ctx) {
-    if (ctx) usvkFrameGenDestroy((UsVkFrameGenContext *)ctx);
+    if (!ctx) return;
+    HrFrameGenCtx *wrap = (HrFrameGenCtx *)ctx;
+    if (wrap->ctx) usvkFrameGenDestroy(wrap->ctx);
+    free(wrap);
 }

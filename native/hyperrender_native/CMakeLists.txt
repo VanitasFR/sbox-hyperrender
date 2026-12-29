@@ -31,6 +31,17 @@ set_target_properties(hyperrender_native PROPERTIES
     OUTPUT_NAME "hyperrender_native"
 )
 
+if(MINGW)
+    set_target_properties(hyperrender_native PROPERTIES PREFIX "")
+    # Bundle MinGW C/C++/winpthread runtimes so hyperrender_native.dll is self-contained on Windows and Proton.
+    target_link_options(hyperrender_native PRIVATE
+        -static-libgcc
+        -static-libstdc++
+        -static
+        -Wl,-s
+    )
+endif()
+
 target_compile_definitions(hyperrender_native PRIVATE
     HYPERRENDER_NATIVE_EXPORTS
     $<$<BOOL:${HYPERRENDER_ENABLE_DLSS5}>:HYPERRENDER_HAS_DLSS5=1>

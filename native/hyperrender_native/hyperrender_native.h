@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define HR_NATIVE_ABI_VERSION 3u
+#define HR_NATIVE_ABI_VERSION 5u
 
 typedef enum HrScalerKind {
     HR_SCALER_OFF = 0,
@@ -250,9 +250,29 @@ HR_API int32_t hr_upscaler_get_status(void *ctx, HrUpscalerStatus *outStatus);
 HR_API int32_t hr_upscaler_retire_frame(void *ctx, uint64_t completedFrameIndex);
 HR_API void hr_upscaler_destroy(void *ctx);
 
+typedef struct HrHdrEncodeDispatchInfo {
+    uint64_t commandBuffer;
+    HrImage scene;
+    HrImage overlay;
+    HrImage output;
+    uint32_t width;
+    uint32_t height;
+    uint32_t encodeMode;    /* 0=SDR passthrough, 1=HDR10 PQ BT.2020, 2=scRGB linear FP16 */
+    uint32_t overlayMode;   /* 0=none, 1=straight sRGB alpha, 2=premultiplied sRGB alpha */
+    float paperWhiteNits;
+    float peakNits;
+    uint32_t tonemapMode;   /* 0=passthrough+soft-knee, 1=AgX HDR, 2=ACES HDR, 3=SoftKnee HDR */
+    uint32_t debugMode;     /* 0=Off, 1=Nit heatmap, 2=Pre-tonemap raw scene scope, 3=Gamut/NaN check */
+    uint32_t frameSlot;
+} HrHdrEncodeDispatchInfo;
+
 HR_API void *hr_reactive_mask_create(void);
 HR_API int32_t hr_reactive_mask_dispatch(void *ctx, const HrReactiveMaskDispatchInfo *desc);
 HR_API void hr_reactive_mask_destroy(void *ctx);
+
+HR_API void *hr_hdr_encode_create(void);
+HR_API int32_t hr_hdr_encode_dispatch(void *ctx, const HrHdrEncodeDispatchInfo *desc);
+HR_API void hr_hdr_encode_destroy(void *ctx);
 
 HR_API void *hr_framegen_create(const HrFrameGenCreateInfo *info);
 HR_API int32_t hr_framegen_prepare(void *ctx, const HrFrameGenPrepareInfo *desc);
