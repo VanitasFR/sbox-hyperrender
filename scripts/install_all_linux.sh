@@ -84,7 +84,12 @@ if [[ "$ASSUME_YES" -ne 1 ]]; then
     esac
 fi
 
-"$SETUP_BIN" fetch "${SETS[@]}"
+if ! "$SETUP_BIN" fetch "${SETS[@]}"; then
+    echo ""
+    echo "[WARNING] Some optional vendor sets failed to convert."
+    echo "          Note: DLSS/DLSSG require glslang/glslangValidator on PATH."
+    echo "          Continuing with HyperRender installation anyway..."
+fi
 echo ""
 echo "=== USVK Asset Status ==="
 "$SETUP_BIN"

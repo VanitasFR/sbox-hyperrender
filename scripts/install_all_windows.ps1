@@ -66,7 +66,10 @@ try {
 
     & $SetupExe fetch @Sets
     if ($LASTEXITCODE -ne 0) {
-        throw "usvk-setup fetch exited with code $LASTEXITCODE"
+        Write-Host ""
+        Write-Host "[WARNING] Some optional vendor sets failed to convert (code $LASTEXITCODE)." -ForegroundColor Yellow
+        Write-Host "          Note: DLSS/DLSSG require glslang.exe / glslangValidator.exe (Vulkan SDK) on PATH." -ForegroundColor Yellow
+        Write-Host "          Continuing with HyperRender installation anyway..." -ForegroundColor Yellow
     }
     Write-Host ""
     Write-Host "=== USVK Asset Status ===" -ForegroundColor Cyan
