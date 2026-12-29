@@ -13,6 +13,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ReleaseRepo = "VanitasFR/sbox-hyperrender"
 $ReleaseTag = "v1.0.0-pre.2"
@@ -34,7 +35,13 @@ function Download-ReleaseAsset([string]$Name, [string]$DestDir) {
         gh release download $ReleaseTag -R $ReleaseRepo -p $Name -D $DestDir --clobber
     } else {
         $url = "https://github.com/$ReleaseRepo/releases/download/$ReleaseTag/$Name"
-        Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($curl) {
+            & $curl.Source -fSL --retry 2 --retry-delay 1 -o $out $url
+            if ($LASTEXITCODE -ne 0) { throw "curl.exe failed ($LASTEXITCODE) downloading $Name" }
+        } else {
+            Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+        }
     }
     return $out
 }

@@ -1,20 +1,19 @@
 ﻿# SPDX-License-Identifier: MIT
 # One-click auto-installer for sbox-hyperrender (Windows x64).
-# 1) Auto-detects Steam s&box (via libraryfolders.vdf).
-# 2) Backs up ONLY overwritten files into <GameDir>\.hyperrender-backup\.
-# 3) If Steam's native bin\win64\ ABI does not match c074d7729 (e.g. Steam 26.12.26, which crashes with 0xc0000005),
-#    automatically downloads the matching c074d7729 runtime binaries directly from Facepunch's official public
-#    R2 feed (https://artifacts.sbox.game) after backing up the originals to .hyperrender-backup\win64-stock\.
-# 4) Disables bin\win64\managed (R2R), overlays HyperRender files, and drops Uninstall-HyperRender.bat in <GameDir>\.
+# Works on BOTH Windows PowerShell 5.1 and PowerShell 7+.
+# Uses parallel curl.exe (up to 12 concurrent downloads) for fast R2 & GitHub downloads.
 
 [CmdletBinding()]
 param(
     [string]$GameDir = "",
+    [int]$MaxParallel = 12,
     [switch]$SkipNativeMatch,
     [switch]$Yes
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue" # Eliminates PowerShell 5.1's massive progress-bar slowdown
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ReleaseRepo = "VanitasFR/sbox-hyperrender"
 $ReleaseTag = "v1.0.0-pre.2"
@@ -22,6 +21,21 @@ $ZipName = "sbox-hyperrender-$ReleaseTag-win64.zip"
 $BaseCommit = "c074d7729f51d877097468c0a2936fce4309c40f"
 $ArtifactsBase = "https://artifacts.sbox.game"
 $ExpectedEngine2Size = 22038864
+
+$CurlExe = ""
+$curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+if ($curlCmd) { $CurlExe = $curlCmd.Source }
+
+function Fast-DownloadFile([string]$Url, [string]$OutFile) {
+    if ($CurlExe) {
+        & $CurlExe -fSL --retry 2 --retry-delay 1 -o $OutFile $Url
+        if ($LASTEXITCODE -ne 0) {
+            throw "curl.exe failed ($LASTEXITCODE) downloading $Url"
+        }
+    } else {
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+    }
+}
 
 function Find-SteamSbox {
     $steamPaths = @()
@@ -56,21 +70,28 @@ function Find-SteamSbox {
     return ""
 }
 
-function Sync-MatchingWin64Runtime([string]$TargetDir, [string]$BackupDir) {
+function Sync-MatchingWin64Runtime([string]$TargetDir, [string]$BackupDir, [int]$Workers) {
     Write-Host "[ABI] Fetching Facepunch official public manifest for $BaseCommit ..." -ForegroundColor Cyan
-    $manifestUrl = "$ArtifactsBase/manifests/$BaseCommit.json"
-    $manifest = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing
-    $wanted = $manifest.files | Where-Object {
-        (($_.path -like "game/bin/win64/*") -and ($_.path -notlike "game/bin/win64/logs/*") -and ($_.path -notlike "*.exp") -and ($_.path -notlike "*.lib")) -or
-        ($_.path -eq "game/sbox-launcher.exe")
+    $manifestTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sbox-manifest-" + [Guid]::NewGuid().ToString("N") + ".json")
+    try {
+        Fast-DownloadFile "$ArtifactsBase/manifests/$BaseCommit.json" $manifestTmp
+        $manifest = Get-Content -Path $manifestTmp -Raw | ConvertFrom-Json
+    }
+    finally {
+        Remove-Item -Force $manifestTmp -ErrorAction SilentlyContinue
     }
 
+    $wanted = @($manifest.files | Where-Object {
+        (($_.path -like "game/bin/win64/*") -and ($_.path -notlike "game/bin/win64/logs/*") -and ($_.path -notlike "*.exp") -and ($_.path -notlike "*.lib")) -or
+        ($_.path -eq "game/sbox-launcher.exe")
+    })
+
     $stockBackupRoot = Join-Path $BackupDir "win64-stock"
-    $total = $wanted.Count
-    $idx = 0
-    $downloaded = 0
+    $queue = New-Object System.Collections.Generic.List[object]
+    $totalBytes = [long]0
+
+    Write-Host "[ABI] Checking $($wanted.Count) runtime file(s)..." -ForegroundColor Cyan
     foreach ($entry in $wanted) {
-        $idx++
         $rel = $entry.path.Substring(5) -replace '/', '\'
         $dest = Join-Path $TargetDir $rel
         $wantSize = [long]$entry.size
@@ -96,18 +117,104 @@ function Sync-MatchingWin64Runtime([string]$TargetDir, [string]$BackupDir) {
         }
 
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
-        $tmp = "$dest.hrtmp"
-        Write-Host ("  [{0}/{1}] Downloading {2} ({3:N1} MB)" -f $idx, $total, $rel, ($wantSize / 1MB))
-        Invoke-WebRequest -Uri "$ArtifactsBase/artifacts/$wantHash" -OutFile $tmp -UseBasicParsing
-        $gotHash = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($gotHash -ne $wantHash) {
-            Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-            throw "SHA-256 mismatch downloading $rel"
-        }
-        Move-Item -Force $tmp $dest
-        $downloaded++
+        $queue.Add([PSCustomObject]@{
+            Rel      = $rel
+            Dest     = $dest
+            Tmp      = "$dest.hrtmp"
+            Url      = "$ArtifactsBase/artifacts/$wantHash"
+            WantSize = $wantSize
+            WantHash = $wantHash
+        })
+        $totalBytes += $wantSize
     }
-    Write-Host "[OK] Synced $downloaded matching c074d7729 win64 native file(s) from artifacts.sbox.game." -ForegroundColor Green
+
+    if ($queue.Count -eq 0) {
+        Write-Host "[OK] All c074d7729 win64 runtime files are already up to date." -ForegroundColor Green
+        return
+    }
+
+    if ($Workers -lt 1) { $Workers = 1 }
+    Write-Host ("[ABI] Downloading {0} file(s) ({1:N1} MB) with up to {2} parallel threads..." -f $queue.Count, ($totalBytes / 1MB), $Workers) -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    if ($CurlExe) {
+        $active = New-Object System.Collections.Generic.List[object]
+        $nextIdx = 0
+        $doneCount = 0
+        $failed = New-Object System.Collections.Generic.List[string]
+
+        while ($nextIdx -lt $queue.Count -or $active.Count -gt 0) {
+            while ($active.Count -lt $Workers -and $nextIdx -lt $queue.Count) {
+                $item = $queue[$nextIdx]
+                $nextIdx++
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $CurlExe
+                $psi.Arguments = "-fsSL --retry 2 --retry-delay 1 -o `"$($item.Tmp)`" `"$($item.Url)`""
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $active.Add([PSCustomObject]@{ Item = $item; Proc = $proc })
+            }
+
+            $stillRunning = New-Object System.Collections.Generic.List[object]
+            foreach ($job in $active) {
+                if (-not $job.Proc.HasExited) {
+                    $stillRunning.Add($job)
+                    continue
+                }
+                $item = $job.Item
+                $exit = $job.Proc.ExitCode
+                $job.Proc.Dispose()
+                $doneCount++
+
+                if ($exit -ne 0 -or -not (Test-Path $item.Tmp)) {
+                    Remove-Item -Force $item.Tmp -ErrorAction SilentlyContinue
+                    $failed.Add("$($item.Rel) (curl exit $exit)")
+                    continue
+                }
+                $gotSize = (Get-Item $item.Tmp).Length
+                if ($gotSize -ne $item.WantSize) {
+                    Remove-Item -Force $item.Tmp -ErrorAction SilentlyContinue
+                    $failed.Add("$($item.Rel) (size $gotSize != $($item.WantSize))")
+                    continue
+                }
+                $gotHash = (Get-FileHash -Path $item.Tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($gotHash -ne $item.WantHash) {
+                    Remove-Item -Force $item.Tmp -ErrorAction SilentlyContinue
+                    $failed.Add("$($item.Rel) (sha256 mismatch)")
+                    continue
+                }
+                Move-Item -Force $item.Tmp $item.Dest
+                Write-Host ("  [{0}/{1}] OK {2} ({3:N1} MB)" -f $doneCount, $queue.Count, $item.Rel, ($item.WantSize / 1MB))
+            }
+            $active = $stillRunning
+            if ($active.Count -gt 0) {
+                Start-Sleep -Milliseconds 100
+            }
+        }
+
+        if ($failed.Count -gt 0) {
+            throw ("Failed downloading {0} file(s): {1}" -f $failed.Count, ($failed -join "; "))
+        }
+    } else {
+        # Fallback when curl.exe is unavailable (progress bar disabled for speed)
+        $doneCount = 0
+        foreach ($item in $queue) {
+            $doneCount++
+            Write-Host ("  [{0}/{1}] Downloading {2} ({3:N1} MB)" -f $doneCount, $queue.Count, $item.Rel, ($item.WantSize / 1MB))
+            Invoke-WebRequest -Uri $item.Url -OutFile $item.Tmp -UseBasicParsing
+            $gotHash = (Get-FileHash -Path $item.Tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($gotHash -ne $item.WantHash) {
+                Remove-Item -Force $item.Tmp -ErrorAction SilentlyContinue
+                throw "SHA-256 mismatch downloading $($item.Rel)"
+            }
+            Move-Item -Force $item.Tmp $item.Dest
+        }
+    }
+
+    $sw.Stop()
+    $mbPerSec = if ($sw.Elapsed.TotalSeconds -gt 0) { ($totalBytes / 1MB) / $sw.Elapsed.TotalSeconds } else { 0 }
+    Write-Host ("[OK] Synced {0} c074d7729 win64 file(s) in {1:N1}s ({2:N1} MB/s)." -f $queue.Count, $sw.Elapsed.TotalSeconds, $mbPerSec) -ForegroundColor Green
 }
 
 if (-not $GameDir) {
@@ -135,7 +242,7 @@ if ((Test-Path $Engine2) -and -not $SkipNativeMatch) {
     if ($sz -ne $ExpectedEngine2Size) {
         $NeedsNativeSync = $true
         Write-Host "[INFO] engine2.dll size ($sz B) differs from c074d7729 ($ExpectedEngine2Size B) — this causes 0xc0000005 if mismatched." -ForegroundColor Yellow
-        Write-Host "       Installer will auto-back up originals and fetch matching c074d7729 win64 DLLs from artifacts.sbox.game (~450 MB)." -ForegroundColor Yellow
+        Write-Host "       Will back up originals and fetch matching c074d7729 win64 DLLs in parallel from artifacts.sbox.game (~450 MB)." -ForegroundColor Yellow
     } else {
         Write-Host "[OK] Matched c074d7729 engine2.dll ($sz B)." -ForegroundColor Green
     }
@@ -153,7 +260,7 @@ if (Get-Process -Name "sbox", "sbox-dev" -ErrorAction SilentlyContinue) {
     throw "Please close s&box before installing."
 }
 
-# Locate payload folder (either extracted alongside this script, or auto-download from GitHub Releases)
+# Locate payload folder (either extracted alongside this script, or fast-download from GitHub Releases)
 $PayloadDir = $ScriptDir
 $TempDir = ""
 if (-not (Test-Path (Join-Path $PayloadDir "bin\win64\hyperrender_native.dll"))) {
@@ -164,8 +271,7 @@ if (-not (Test-Path (Join-Path $PayloadDir "bin\win64\hyperrender_native.dll")))
     if (Get-Command gh -ErrorAction SilentlyContinue) {
         gh release download $ReleaseTag -R $ReleaseRepo -p $ZipName -D $TempDir --clobber
     } else {
-        $Url = "https://github.com/$ReleaseRepo/releases/download/$ReleaseTag/$ZipName"
-        Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+        Fast-DownloadFile "https://github.com/$ReleaseRepo/releases/download/$ReleaseTag/$ZipName" $ZipPath
     }
     $ExtractDir = Join-Path $TempDir "extract"
     Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
@@ -194,10 +300,10 @@ try {
         Write-Host "[KEEP] Existing backup found at $BackupDir (leaving untouched)." -ForegroundColor DarkGray
     }
 
-    # 2. Match win64 native ABI (prevents 0xc0000005 / tier0.dll crash on Steam 26.12.26!)
+    # 2. Match win64 native ABI in parallel (prevents 0xc0000005 / tier0.dll crash on Steam 26.12.26!)
     if ($NeedsNativeSync) {
         Write-Host "[2/5] Syncing matching c074d7729 win64 native binaries from Facepunch R2..." -ForegroundColor Cyan
-        Sync-MatchingWin64Runtime -TargetDir $GameDir -BackupDir $BackupDir
+        Sync-MatchingWin64Runtime -TargetDir $GameDir -BackupDir $BackupDir -Workers $MaxParallel
     } else {
         Write-Host "[2/5] Native win64 ABI already matches (or skipped)." -ForegroundColor DarkGray
     }
