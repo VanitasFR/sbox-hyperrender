@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Safe uninstaller for sbox-hyperrender (Linux x64).
-# Removes libhyperrender_native.so, optionally restores stock files from --backup=<dir>,
-# and optionally removes downloaded USVK model assets (--remove-assets).
+# One-click auto-uninstaller for sbox-hyperrender (Linux x64).
+# Auto-detects s&box (arg/--game, current dir, ../sbox-public/game, or Steam libraryfolders.vdf),
+# removes libhyperrender_native.so, restores <GameDir>/.hyperrender-backup/ automatically,
+# and asks before deleting downloaded USVK model assets (~/.local/share/universal-scalers).
 set -euo pipefail
 
 GAME_DIR=""
@@ -24,6 +25,18 @@ for arg in "$@"; do
     esac
 done
 
+find_steam_sbox() {
+    local vdf="$HOME/.local/share/Steam/steamapps/libraryfolders.vdf"
+    [[ -f "$vdf" ]] || return 0
+    local p
+    while IFS= read -r p; do
+        if [[ -f "$p/steamapps/common/sbox/sbox" ]]; then
+            echo "$p/steamapps/common/sbox"
+            return 0
+        fi
+    done < <(grep '"path"' "$vdf" | sed 's/.*"path"[[:space:]]*"\([^"]*\)".*/\1/')
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "$GAME_DIR" ]]; then
     if [[ -f "$SCRIPT_DIR/sbox" ]]; then
@@ -31,18 +44,25 @@ if [[ -z "$GAME_DIR" ]]; then
     elif [[ -f "$SCRIPT_DIR/../sbox-public/game/sbox" ]]; then
         GAME_DIR="$(cd "$SCRIPT_DIR/../sbox-public/game" && pwd)"
     else
-        read -r -p "Enter path to your s&box game folder (containing ./sbox): " GAME_DIR
+        GAME_DIR="$(find_steam_sbox || true)"
     fi
 fi
-
+if [[ -z "$GAME_DIR" ]]; then
+    read -r -p "Enter path to your s&box game folder (containing ./sbox): " GAME_DIR
+fi
 if [[ ! -d "$GAME_DIR" ]]; then
     echo "ERROR: Game directory not found: $GAME_DIR" >&2
     exit 1
 fi
 
+AUTO_BACKUP="$GAME_DIR/.hyperrender-backup"
+if [[ -z "$BACKUP_DIR" && -d "$AUTO_BACKUP" ]]; then
+    BACKUP_DIR="$AUTO_BACKUP"
+fi
+
 echo "Target s&box folder: $GAME_DIR"
 if [[ "$ASSUME_YES" -ne 1 ]]; then
-    read -r -p "Uninstall sbox-hyperrender from this folder? [y/N] " confirm
+    read -r -p "Uninstall sbox-hyperrender and restore stock files? [y/N] " confirm
     case "$confirm" in
         y|Y|yes|YES) ;;
         *) echo "Cancelled."; exit 0 ;;
@@ -63,38 +83,22 @@ else
     echo "[SKIP] libhyperrender_native.so not found."
 fi
 
-# 2. Restore overwritten files if --backup provided
-if [[ -n "$BACKUP_DIR" ]]; then
-    if [[ ! -d "$BACKUP_DIR" ]]; then
-        echo "ERROR: Backup directory not found: $BACKUP_DIR" >&2
-        exit 1
-    fi
+# 2. Restore overwritten files from automatic backup (or custom --backup)
+if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
     echo "Restoring stock managed DLLs, menu addon, and hud_composite shader from $BACKUP_DIR ..."
-    cp -f "$BACKUP_DIR/bin/managed/"*.dll "$GAME_DIR/bin/managed/"
+    [[ -d "$BACKUP_DIR/bin/managed" ]] && cp -f "$BACKUP_DIR/bin/managed/"*.dll "$GAME_DIR/bin/managed/"
     [[ -d "$BACKUP_DIR/addons/menu/.bin" ]] && cp -f "$BACKUP_DIR/addons/menu/.bin/"* "$GAME_DIR/addons/menu/.bin/"
     HUD_REL="addons/sandbox/Assets/shaders/hud_composite.shader_c"
     [[ -f "$BACKUP_DIR/$HUD_REL" ]] && cp -f "$BACKUP_DIR/$HUD_REL" "$GAME_DIR/$HUD_REL"
-    echo "[OK] Restored files from backup."
+    [[ "$BACKUP_DIR" == "$AUTO_BACKUP" ]] && rm -rf "$AUTO_BACKUP"
+    echo "[OK] Restored stock files and cleaned up backup."
 else
-    echo "[INFO] To restore stock bin/managed/*.dll, menu addon, and hud_composite.shader_c:"
-    echo "       - Staged copy: delete the staged folder (your original install is untouched)."
+    echo "[INFO] No .hyperrender-backup found. To restore stock bin/managed/*.dll, menu addon, and shader:"
     echo "       - sbox-public checkout: run 'git checkout master && ./Setup.sh'."
-    echo "       - Or re-run with --backup=<stock-backup-dir>."
+    echo "       - Staged copy: delete the staged folder (original install is untouched)."
 fi
 
-# 3. Optionally remove Proton stage if it exists and user wants clean slate
-if [[ -d "$HOME/sbox-win64-stage" && -d "$HOME/sbox-win64-stock-backup" && "$ASSUME_YES" -ne 1 ]]; then
-    read -r -p "Also reset ~/sbox-win64-stage back to untouched stock backup? [y/N] " reset_stage
-    case "$reset_stage" in
-        y|Y|yes|YES)
-            rm -rf "$HOME/sbox-win64-stage"
-            cp -a --reflink=auto "$HOME/sbox-win64-stock-backup" "$HOME/sbox-win64-stage"
-            echo "[OK] Reset ~/sbox-win64-stage from stock backup."
-            ;;
-    esac
-fi
-
-# 4. Optionally remove USVK model assets
+# 3. Optionally remove USVK model assets
 ASSET_DIR="${USVK_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/universal-scalers}"
 if [[ -d "$ASSET_DIR" ]]; then
     if [[ "$REMOVE_ASSETS" -ne 1 && "$ASSUME_YES" -ne 1 ]]; then
