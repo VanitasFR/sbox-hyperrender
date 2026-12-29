@@ -56,6 +56,32 @@ try {
         Write-Host "[1/3] Using local $SetupExe" -ForegroundColor Green
     }
 
+    # Step 1b: Ensure glslang.exe / glslangValidator.exe is available on PATH (required by usvk-setup for DLSS & DLSSG)
+    $HasGlslang = (Test-Path (Join-Path $ScriptDir "glslang.exe")) -or
+                  (Test-Path (Join-Path $ScriptDir "glslangValidator.exe")) -or
+                  (Get-Command glslang.exe -ErrorAction SilentlyContinue) -or
+                  (Get-Command glslangValidator.exe -ErrorAction SilentlyContinue)
+    if (-not $HasGlslang) {
+        Write-Host "[1b/3] Downloading Khronos glslang 16.7.0 (required to compile DLSS 4 & DLSSG shaders)..." -ForegroundColor Cyan
+        $gTmp = Ensure-TempDir
+        $gZip = Join-Path $gTmp "glslang-windows-x64.zip"
+        $gUrl = "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip"
+        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($curl) {
+            & $curl.Source -fSL --retry 2 --retry-delay 1 -o $gZip $gUrl
+            if ($LASTEXITCODE -ne 0) { throw "curl.exe failed ($LASTEXITCODE) downloading glslang" }
+        } else {
+            Invoke-WebRequest -Uri $gUrl -OutFile $gZip -UseBasicParsing
+        }
+        $gDir = Join-Path $gTmp "glslang"
+        Expand-Archive -Path $gZip -DestinationPath $gDir -Force
+        $gBin = Join-Path $gDir "bin"
+        if (Test-Path $gBin) {
+            $env:PATH = "$gBin;$env:PATH"
+            Write-Host "[OK] Khronos glslang ready (temporary, added to PATH for setup)." -ForegroundColor Green
+        }
+    }
+
     # Step 2: Fetch & convert ALL vendor upscaler/FG assets directly from official vendor sources
     $Sets = @("fsr4", "fsr4_mlfg", "xess", "xefg", "dlss", "dlssg")
     if ($IncludeDlss5) { $Sets += "dlss5" }

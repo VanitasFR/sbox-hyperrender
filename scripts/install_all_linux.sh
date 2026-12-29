@@ -67,6 +67,20 @@ else
 fi
 echo "[1/3] Using $SETUP_BIN"
 
+# Step 1b: Ensure glslang / glslangValidator is available on PATH (required by usvk-setup for DLSS & DLSSG)
+if ! command -v glslang >/dev/null 2>&1 && ! command -v glslangValidator >/dev/null 2>&1 && [[ ! -x "$SCRIPT_DIR/glslang" ]]; then
+    echo "[1b/3] Downloading Khronos glslang 16.7.0 (required to compile DLSS 4 & DLSSG shaders)..."
+    ensure_tmp
+    G_ZIP="$TEMP_DIR/glslang-linux-x64.zip"
+    curl -fsSL -o "$G_ZIP" "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-linux-x86_64-release.zip"
+    G_DIR="$TEMP_DIR/glslang"
+    mkdir -p "$G_DIR"
+    python3 -c "import zipfile; zipfile.ZipFile('$G_ZIP').extractall('$G_DIR')"
+    chmod +x "$G_DIR/bin/"* 2>/dev/null || true
+    export PATH="$G_DIR/bin:$PATH"
+    echo "[OK] Khronos glslang ready (temporary, added to PATH for setup)."
+fi
+
 # Step 2: Fetch & convert ALL vendor upscaler/FG assets directly from official vendor sources
 SETS=(fsr4 fsr4_mlfg xess xefg dlss dlssg)
 if [[ "$INCLUDE_DLSS5" -eq 1 ]]; then
